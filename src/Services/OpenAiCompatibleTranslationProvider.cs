@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Json;
 using System.Net.Sockets;
+using System.Text;
 using System.Text.Json;
 using AITranslator.Models;
 
@@ -553,7 +554,7 @@ public sealed class OpenAiCompatibleTranslationProvider : ITranslationProvider
         var trimmed = StripMarkdownFence(content.Trim());
         try
         {
-            using var resultJson = JsonDocument.Parse(trimmed);
+            using var resultJson = ParseModelJson(trimmed);
             var root = resultJson.RootElement;
             var translation = ReadString(root, "translation");
             if (string.IsNullOrWhiteSpace(translation))
@@ -568,11 +569,16 @@ public sealed class OpenAiCompatibleTranslationProvider : ITranslationProvider
                 ContextualTranslation = NullWhenEmpty(ReadString(root, "contextual_translation"))
             };
         }
-        catch (JsonException)
+        catch (JsonException exception)
         {
             if (string.IsNullOrWhiteSpace(trimmed))
             {
                 throw new TranslationServiceException("翻译 API 返回了空内容。");
+            }
+
+            if (trimmed.StartsWith('{'))
+            {
+                throw new TranslationServiceException("翻译 API 返回了无法解析的 JSON。", exception);
             }
 
             return new TranslationResult(trimmed, null, null, [], provider)
@@ -686,7 +692,7 @@ public sealed class OpenAiCompatibleTranslationProvider : ITranslationProvider
         var trimmed = StripMarkdownFence(content.Trim());
         try
         {
-            using var resultJson = JsonDocument.Parse(trimmed);
+            using var resultJson = ParseModelJson(trimmed);
             var root = resultJson.RootElement;
             var definition = ReadString(root, "definition");
             if (string.IsNullOrWhiteSpace(definition))
@@ -708,11 +714,16 @@ public sealed class OpenAiCompatibleTranslationProvider : ITranslationProvider
                 ContextEnglishPronunciations = ReadPronunciations(root, "contextual_english_pronunciations")
             };
         }
-        catch (JsonException)
+        catch (JsonException exception)
         {
             if (string.IsNullOrWhiteSpace(trimmed))
             {
                 throw new TranslationServiceException("翻译 API 返回了空内容。");
+            }
+
+            if (trimmed.StartsWith('{'))
+            {
+                throw new TranslationServiceException("翻译 API 返回了无法解析的 JSON。", exception);
             }
 
             return new LookupAnalysisResult(string.Empty, requestedTargetLanguage, sourceText, null, trimmed, null,
@@ -748,6 +759,62 @@ public sealed class OpenAiCompatibleTranslationProvider : ITranslationProvider
         }
 
         return results;
+    }
+
+    /// <summary>解析模型返回的 JSON 对象；尾部残缺（截断、多余逗号或引号）时保留最后一个完整属性之前的内容。</summary>
+    private static JsonDocument ParseModelJson(string text)
+    {
+        try
+        {
+            return JsonDocument.Parse(text);
+        }
+        catch (JsonException) when (TryTrimToLastCompleteProperty(text, out var repaired))
+        {
+            return JsonDocument.Parse(repaired);
+        }
+    }
+
+    private static bool TryTrimToLastCompleteProperty(string text, out string repaired)
+    {
+        repaired = string.Empty;
+        var bytes = Encoding.UTF8.GetBytes(text);
+        var reader = new Utf8JsonReader(bytes);
+        var lastPropertyEnd = 0L;
+        try
+        {
+            if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
+            {
+                return false;
+            }
+
+            while (reader.Read())
+            {
+                if (reader.CurrentDepth == 0)
+                {
+                    // 根对象已完整闭合，失败原因是其后的多余内容。
+                    repaired = Encoding.UTF8.GetString(bytes, 0, (int)reader.BytesConsumed);
+                    return true;
+                }
+
+                if (reader.CurrentDepth == 1 && reader.TokenType is not (JsonTokenType.PropertyName or JsonTokenType.StartObject
+                        or JsonTokenType.StartArray))
+                {
+                    lastPropertyEnd = reader.BytesConsumed;
+                }
+            }
+        }
+        catch (JsonException)
+        {
+            // 读到残缺处为止，使用此前记录的位置。
+        }
+
+        if (lastPropertyEnd == 0)
+        {
+            return false;
+        }
+
+        repaired = Encoding.UTF8.GetString(bytes, 0, (int)lastPropertyEnd) + "}";
+        return true;
     }
 
     private static string StripMarkdownFence(string value)
